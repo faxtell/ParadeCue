@@ -1,11 +1,12 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import UIKit
 
 @MainActor
 struct MainView: View {
     @ObservedObject var controller: ShowController
-    @State private var selectedCue: Cue = .moving
-    @State private var importing = false
+    @State private var selectedCue: Cue?
+    @State private var importError: String?
     @State private var tab = 0
     @State private var confirmReset = false
     private let accent = Color(red: 0.37, green: 0.89, blue: 0.72)
@@ -20,9 +21,18 @@ struct MainView: View {
                 .tabItem { Label("設定", systemImage: "gearshape") }.tag(2)
         }
         .tint(accent)
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: false) { result in
-            do { if let url = try result.get().first { try controller.add(selectedCue, from: url) } }
-            catch { controller.error = error.localizedDescription }
+        .sheet(item: $selectedCue, onDismiss: {
+            if let message = importError {
+                importError = nil
+                controller.error = message
+            }
+        }) { cue in
+            AudioDocumentPicker(onPick: { url in
+                do { try controller.add(cue, from: url) }
+                catch { importError = error.localizedDescription }
+                selectedCue = nil
+            }, onCancel: { selectedCue = nil })
+            .ignoresSafeArea()
         }
         .alert("エラー", isPresented: Binding(get: { controller.error != nil }, set: { if !$0 { controller.error = nil } })) {
             Button("OK") { controller.error = nil }
@@ -96,7 +106,7 @@ struct MainView: View {
         Button { tab = 1 } label: {
             HStack {
                 Image(systemName: "music.note.list")
-                Text("まず移動曲とショー曲を登録")
+                Text("まず移動曲を登録")
                 Spacer()
                 Image(systemName: "chevron.right")
             }
@@ -152,7 +162,9 @@ struct MainView: View {
         case .opening: return "オープニング再生中"
         case .moving: return "移動音楽をループ再生中"
         case .stopping: return "停止演出を再生中"
-        case .show: return controller.autoReturn ? "ショー終了後、自動的に移動再開" : "ショー音楽をループ再生中"
+        case .show:
+            if controller.library[.show] == nil { return "停止中 • 移動再開を押してください" }
+            return controller.autoReturn ? "ショー終了後、自動的に移動再開" : "ショー音楽をループ再生中"
         case .restarting: return "移動再開の演出中"
         case .finishing: return "フィナーレ再生中"
         }
@@ -173,30 +185,54 @@ struct MainView: View {
         List {
             Section {
                 ForEach(Cue.allCases) { cue in
-                    HStack(spacing: 12) {
-                        Image(systemName: cue.icon).font(.title3).foregroundStyle(accent).frame(width: 26)
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(cue.title).font(.headline)
-                            if let item = controller.library[cue] {
-                                Text(item.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                Text(String(format: "%d:%02d", Int(item.seconds) / 60, Int(item.seconds) % 60))
-                                    .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
-                            } else { Text(cue.required ? "必須 • 未登録" : "任意 • 未登録").font(.caption).foregroundStyle(.secondary) }
-                        }
-                        Spacer()
-                        Button { selectedCue = cue; importing = true } label: { Image(systemName: controller.library[cue] == nil ? "plus.circle.fill" : "arrow.triangle.2.circlepath") }
-                            .buttonStyle(.borderless).accessibilityLabel(cue.title + "を登録")
-                        if controller.library[cue] != nil {
-                            Button(role: .destructive) { controller.remove(cue) } label: { Image(systemName: "trash").foregroundStyle(.red) }
-                                .buttonStyle(.borderless).accessibilityLabel(cue.title + "を削除")
-                        }
-                    }.padding(.vertical, 5).disabled(!controller.canEdit)
+                    cueRow(cue)
                 }
             } header: { Text("再生順序") } footer: {
-                Text("移動曲とショー曲の2曲が必須です。その他は任意。DRMのないWAV、M4A、MP3などに対応します。1曲5分・合計10分まで。編集は待機中のみ可能です。")
+                Text("移動曲のみ必須です。各行の「ファイルを選択」を押して、ファイルアプリから音源を登録してください。WAV、M4A、MP3などのDRMのない音声に対応します。1曲5分・合計10分まで。編集は待機中のみ可能です。")
             }
         }
     }
+
+    private func cueRow(_ cue: Cue) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Image(systemName: cue.icon).foregroundStyle(accent).frame(width: 26)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(cue.title).font(.headline)
+                    if let item = controller.library[cue] {
+                        Text(item.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        Text(String(format: "%d:%02d", Int(item.seconds) / 60, Int(item.seconds) % 60))
+                            .font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+                    } else {
+                        Text(cue.required ? "必須 • 未登録" : "任意 • 未登録")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+            }
+            HStack(spacing: 12) {
+                Button {
+                    importError = nil
+                    selectedCue = cue
+                } label: {
+                    Label(controller.library[cue] == nil ? "ファイルを選択" : "ファイルを変更", systemImage: "folder")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 5)
+                }
+                .buttonStyle(.bordered)
+                if controller.library[cue] != nil {
+                    Button(role: .destructive) { controller.remove(cue) } label: {
+                        Image(systemName: "trash").padding(.vertical, 5)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel(cue.title + "を削除")
+                }
+            }
+        }
+        .padding(.vertical, 5)
+        .disabled(!controller.canEdit)
+    }
+
     private var settingsPage: some View {
         Form {
             Section("切り替え") {
@@ -204,11 +240,39 @@ struct MainView: View {
                 Toggle("ショー終了後に自動再開", isOn: $controller.autoReturn)
             }.disabled(!controller.canEdit)
             Section("使い方") {
-                Text("移動曲を再生中に停止・ショーを押すと、停止演出を経てショー曲に切り替わります。自動再開がオフの場合は、移動再開を押すまでショー曲をループします。")
+                Text("移動曲を再生中に停止・ショーを押すと、登録済みの停止演出とショー曲を再生します。ショー曲が未登録の場合は無音で待機し、移動再開を押すと移動曲に戻ります。自動再開はショー曲登録時のみ有効です。")
                 Text("ループ終端モードでは、音源全体の終わりまで待ちます。短いループ専用音源を使うと、待ち時間を短くできます。")
                 Text("画面ロック中も再生できます。通話などによる割り込みや出力機器の切断時は、安全のため再生を停止します。")
             }
-            Section("アプリについて") { LabeledContent("バージョン", value: "0.1.0") }
+            Section("アプリについて") { LabeledContent("バージョン", value: "0.1.1") }
+        }
+    }
+}
+
+@MainActor
+private struct AudioDocumentPicker: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+    let onCancel: () -> Void
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        // Some file providers label audio as generic data. Allow selection and validate after import.
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let parent: AudioDocumentPicker
+        init(parent: AudioDocumentPicker) { self.parent = parent }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            guard let url = urls.first else { parent.onCancel(); return }
+            parent.onPick(url)
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            parent.onCancel()
         }
     }
 }

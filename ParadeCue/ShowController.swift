@@ -15,7 +15,7 @@ enum Cue: String, CaseIterable, Identifiable, Codable {
         case .finale: return "フィナーレ"
         }
     }
-    var required: Bool { self == .moving || self == .show }
+    var required: Bool { self == .moving }
     var icon: String {
         switch self {
         case .opening: return "sparkles"
@@ -41,7 +41,7 @@ enum CueError: LocalizedError {
         case .invalid: return "音源を読み込めませんでした。DRMのない音声ファイルを選択してください。"
         case .tooLong: return "1つの音源は5分以内にしてください。"
         case .totalTooLong: return "登録音源の合計は10分以内にしてください。"
-        case .missing: return "移動曲とショー曲を登録してください。"
+        case .missing: return "移動曲を登録してください。"
         case .conversion: return "音声の変換に失敗しました。WAVまたはAACをお試しください。"
         }
     }
@@ -80,11 +80,12 @@ final class ShowController: ObservableObject {
         FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("ParadeCueAudio", isDirectory: true)
     }
-    var ready: Bool { library[.moving] != nil && library[.show] != nil }
+    var ready: Bool { library[.moving] != nil }
     var canEdit: Bool { mode == .idle }
     var canShow: Bool { mode == .moving && pending == nil }
-    var canResume: Bool { mode == .show && pending == nil && !autoReturn }
-    var canFinish: Bool { (mode == .moving || mode == .show) && pending == nil && !(mode == .show && autoReturn) }
+    var effectiveAutoReturn: Bool { autoReturn && library[.show] != nil }
+    var canResume: Bool { mode == .show && pending == nil && !effectiveAutoReturn }
+    var canFinish: Bool { (mode == .moving || mode == .show) && pending == nil && !(mode == .show && effectiveAutoReturn) }
 
     init() {
         if let data = UserDefaults.standard.data(forKey: "cueLibrary"),
@@ -127,7 +128,14 @@ final class ShowController: ObservableObject {
         let fileName = UUID().uuidString + "." + (source.pathExtension.isEmpty ? "wav" : source.pathExtension)
         let dest = root.appendingPathComponent(fileName)
         do {
-            try fm.copyItem(at: source, to: dest)
+            var coordinationError: NSError?
+            var copyError: Error?
+            NSFileCoordinator().coordinate(readingItemAt: source, options: [], error: &coordinationError) { readableURL in
+                do { try fm.copyItem(at: readableURL, to: dest) }
+                catch { copyError = error }
+            }
+            if let coordinationError { throw coordinationError }
+            if let copyError { throw copyError }
             let file = try AVAudioFile(forReading: dest)
             let seconds = Double(file.length) / file.processingFormat.sampleRate
             guard seconds.isFinite, seconds > 0 else { throw CueError.invalid }
@@ -176,7 +184,7 @@ final class ShowController: ObservableObject {
         do {
             buffers = [:]
             for (cue, item) in library { buffers[cue] = try decode(root.appendingPathComponent(item.file)) }
-            guard buffers[.moving] != nil, buffers[.show] != nil else { throw CueError.missing }
+            guard buffers[.moving] != nil else { throw CueError.missing }
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default)
             try session.setActive(true)
@@ -192,18 +200,19 @@ final class ShowController: ObservableObject {
     }
 
     private func beginTransition(_ label: String, to next: Mode, action: () -> Void) {
+        let waitForLoop = boundary && (mode == .moving || (mode == .show && buffers[.show] != nil))
         generation = UUID()
         pending = label
         guard let marker = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1) else { reset(); return }
         marker.frameLength = 1
         if let channels = marker.floatChannelData { for channel in 0..<Int(format.channelCount) { channels[channel][0] = 0 } }
-        if !boundary { player.stop() }
-        enqueue(marker, options: boundary ? [.interruptsAtLoop] : []) { [weak self] in
+        if !waitForLoop { player.stop() }
+        enqueue(marker, options: waitForLoop ? [.interruptsAtLoop] : []) { [weak self] in
             self?.pending = nil
             self?.mode = next
         }
         action()
-        if !boundary { player.play() }
+        if !waitForLoop { player.play() }
     }
     private func enqueue(_ buffer: AVAudioPCMBuffer, options: AVAudioPlayerNodeBufferOptions = [], after: (() -> Void)? = nil) {
         let token = generation
@@ -227,7 +236,7 @@ final class ShowController: ObservableObject {
         let hasStop = buffers[.stop] != nil
         beginTransition("停止演出を予約", to: hasStop ? .stopping : .show) {
             if hasStop { queueCue(.stop) { [weak self] in self?.mode = .show } }
-            if autoReturn {
+            if effectiveAutoReturn {
                 if let show = buffers[.show] {
                     enqueue(show) { [weak self] in
                         guard let self else { return }
